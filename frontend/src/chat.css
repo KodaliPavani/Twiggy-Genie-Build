@@ -1,0 +1,19 @@
+.message-content{min-width:0;max-width:100%;flex:1}
+.food-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:12px}
+.food-card{background:#fff;border:1px solid #e3e9e2;border-radius:13px;padding:13px;box-shadow:0 3px 12px #17201b08}
+.food-card-head{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}
+.food-card-head strong{font-size:14px}
+.food-card-head b{white-space:nowrap;color:#17623e}
+.food-card>span{display:block;color:#78837c;font-size:12px;margin:6px 0}
+.food-meta{display:flex;flex-wrap:wrap;gap:9px;color:#66736b;font-size:11px}
+.food-meta span{display:inline-flex;align-items:center;gap:3px}
+.food-card>button,.budget-setting>button{margin-top:11px;width:100%;border:0;border-radius:8px;background:#1d7f4d;color:white;padding:8px;font-weight:700}
+.cart-reply{margin-top:8px}
+.cart-reply>div{padding:3px 0}
+.cart-reply>strong{display:block;border-top:1px solid #e5e9e3;margin-top:7px;padding-top:7px}
+.qty-controls{display:flex;align-items:center;gap:3px}
+.qty-controls button{border:0;background:#f2f5f1;color:#56635a;border-radius:5px;min-width:24px;height:24px;display:grid;place-items:center}
+.budget-setting{background:#f6f8f5;border:1px solid #e6eae4;border-radius:10px;padding:10px;margin:4px}
+.budget-setting label{display:block;font-size:12px;color:#647168;margin-bottom:5px}
+.budget-setting input{width:100%;border:1px solid #dfe5dd;border-radius:7px;padding:7px;background:white}
+@media(max-width:780px){.food-options{grid-template-columns:1fr}.message-content{width:calc(100% - 44px)}}
