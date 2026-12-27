@@ -259,4 +259,158 @@ describe("M3 MCP Streamable HTTP integration",()=>{
     expect((db.prepare("SELECT COUNT(*) AS count FROM orders WHERE user_id=?").get(userB.userId) as {count:number}).count)
       .toBe(orderCountBefore);
   });
+
+  it("verifies the complete ₹184/₹224/₹408 Schezwan Fried Rice cart-to-order flow, DB persistence, and allergen enforcement over MCP",async()=>{
+    const dish=db.prepare("SELECT id,restaurant_id,price,allergens FROM dishes WHERE id='D0062'").get() as {id:string;restaurant_id:string;price:number;allergens:string};
+    expect(dish.price).toBe(184);
+    const restaurant=db.prepare("SELECT city,lat,lng,is_open FROM restaurants WHERE id=?").get(dish.restaurant_id) as {city:string;lat:number;lng:number;is_open:number};
+    expect(restaurant.is_open).toBe(1);
+
+    // 1. User with ₹300 budget
+    const tokenRes=await fetch(`${baseUrl}/api/eval/token`,{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({diet:"veg",allergens:[],city:restaurant.city,budget:300})
+    });
+    const {token}=await tokenRes.json() as {token:string};
+    const profileRes=await fetch(`${baseUrl}/api/profile`,{
+      method:"PUT",headers:{Authorization:`Bearer ${token}`,"Content-Type":"application/json"},
+      body:JSON.stringify({city:restaurant.city,address:"42 Indiranagar 100ft Rd",lat:restaurant.lat,lng:restaurant.lng})
+    });
+    const profileData=await profileRes.json() as {user_id:string};
+    const transport=new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`),{
+      requestInit:{headers:{Authorization:`Bearer ${token}`}}
+    });
+    const client=new Client({name:"twiggy-cart-order-audit",version:"1.0.0"});
+    await client.connect(transport);
+    try{
+      // Add qty 1 -> ₹184 subtotal + ₹40 fee = ₹224 (allowed under ₹300)
+      const added=data(await callTool(client,"add_to_cart",{dish_id:dish.id,quantity:1,request_id:randomUUID()}));
+      expect(added.subtotal).toBe(184);
+      expect(added.delivery_fee).toBe(40);
+      expect(added.total).toBe(224);
+
+      // Adding a 2nd qty under ₹300 would be ₹368 + ₹40 = ₹408 -> rejected without corrupting cart
+      const overBudget=await callTool(client,"add_to_cart",{dish_id:dish.id,quantity:1,request_id:randomUUID()});
+      expect(overBudget.isError).toBe(true);
+      expect(errorText(overBudget)).toContain("already 1 in cart");
+      expect(errorText(overBudget)).toContain("₹408");
+      const cartIntact=data(await callTool(client,"view_cart",{}));
+      expect((cartIntact.items as Array<Record<string,unknown>>)).toHaveLength(1);
+      expect((cartIntact.items as Array<Record<string,unknown>>)[0].quantity).toBe(1);
+      expect(cartIntact.subtotal).toBe(184);
+      expect(cartIntact.total).toBe(224);
+
+      // Preview order -> returns confirmation ID, address, ETA, subtotal, fee, total, warnings; does NOT place order
+      const preview=data(await callTool(client,"preview_order",{}));
+      expect(preview.subtotal).toBe(184);
+      expect(preview.delivery_fee).toBe(40);
+      expect(preview.total).toBe(224);
+      expect(preview.delivery_address).toBe("42 Indiranagar 100ft Rd");
+      expect(preview.delivery_city).toBe(restaurant.city);
+      expect(typeof preview.estimated_delivery_time).toBe("number");
+      expect(Array.isArray(preview.warnings)).toBe(true);
+      expect((db.prepare("SELECT COUNT(*) AS count FROM orders WHERE user_id=?").get(profileData.user_id) as {count:number}).count).toBe(0);
+      expect((data(await callTool(client,"view_cart",{})).items as unknown[])).toHaveLength(1);
+
+      // Place order only after explicit confirmation using returned confirmation_id
+      const order=data(await callTool(client,"place_order",{confirmation_id:String(preview.confirmation_id)}));
+      expect(order.status).toBe("PLACED");
+      expect(order.subtotal).toBe(184);
+      expect(order.delivery_fee).toBe(40);
+      expect(order.total).toBe(224);
+
+      // Verify order persisted in DB and cart is cleared ONLY after successful placement
+      const dbOrder=db.prepare("SELECT * FROM orders WHERE id=? AND user_id=?").get(String(order.id),profileData.user_id) as Record<string,unknown>;
+      expect(dbOrder).toMatchObject({subtotal:184,delivery_fee:40,total:224,status:"PLACED"});
+      const dbOrderItems=db.prepare("SELECT dish_id,quantity,unit_price FROM order_items WHERE order_id=?").all(String(order.id));
+      expect(dbOrderItems).toEqual([{dish_id:"D0062",quantity:1,unit_price:184}]);
+      expect((data(await callTool(client,"view_cart",{})).items as unknown[])).toHaveLength(0);
+
+      // Track and cancel
+      const tracked=data(await callTool(client,"track_order",{order_id:String(order.id)}));
+      expect(tracked.status).toBe("PLACED");
+      const cancelled=data(await callTool(client,"cancel_order",{order_id:String(order.id)}));
+      expect(cancelled.status).toBe("CANCELLED");
+      const history=(db.prepare("SELECT status FROM order_status_history WHERE order_id=? ORDER BY changed_at,rowid").all(String(order.id)) as Array<{status:string}>).map(h=>h.status);
+      expect(history).toEqual(["PLACED","CANCELLED"]);
+    }finally{await client.close();}
+
+    // 2. Without ₹300 budget, adding D0062 twice updates quantity to 2 and total to ₹408 (₹368 + ₹40)
+    const unrestrictedRes=await fetch(`${baseUrl}/api/eval/token`,{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({diet:"veg",allergens:[],city:restaurant.city})
+    });
+    const {token:uToken}=await unrestrictedRes.json() as {token:string};
+    await fetch(`${baseUrl}/api/profile`,{
+      method:"PUT",headers:{Authorization:`Bearer ${uToken}`,"Content-Type":"application/json"},
+      body:JSON.stringify({city:restaurant.city,lat:restaurant.lat,lng:restaurant.lng})
+    });
+    const uTransport=new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`),{
+      requestInit:{headers:{Authorization:`Bearer ${uToken}`}}
+    });
+    const uClient=new Client({name:"twiggy-qty2-audit",version:"1.0.0"});
+    await uClient.connect(uTransport);
+    try{
+      await callTool(uClient,"add_to_cart",{dish_id:dish.id,quantity:1,request_id:randomUUID()});
+      const twice=data(await callTool(uClient,"add_to_cart",{dish_id:dish.id,quantity:1,request_id:randomUUID()}));
+      expect((twice.items as Array<Record<string,unknown>>)).toHaveLength(1);
+      expect((twice.items as Array<Record<string,unknown>>)[0].quantity).toBe(2);
+      expect(twice.subtotal).toBe(368);
+      expect(twice.delivery_fee).toBe(40);
+      expect(twice.total).toBe(408);
+    }finally{await uClient.close();}
+
+    // 3. Soy allergen strictly blocks D0062
+    const soyRes=await fetch(`${baseUrl}/api/eval/token`,{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({diet:"veg",allergens:["soy"],city:restaurant.city,budget:500})
+    });
+    const {token:sToken}=await soyRes.json() as {token:string};
+    await fetch(`${baseUrl}/api/profile`,{
+      method:"PUT",headers:{Authorization:`Bearer ${sToken}`,"Content-Type":"application/json"},
+      body:JSON.stringify({city:restaurant.city,lat:restaurant.lat,lng:restaurant.lng})
+    });
+    const sTransport=new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`),{
+      requestInit:{headers:{Authorization:`Bearer ${sToken}`}}
+    });
+    const sClient=new Client({name:"twiggy-soy-audit",version:"1.0.0"});
+    await sClient.connect(sTransport);
+    try{
+      const blocked=await callTool(sClient,"add_to_cart",{dish_id:dish.id,quantity:1,request_id:randomUUID()});
+      expect(blocked.isError).toBe(true);
+      expect(errorText(blocked).toLowerCase()).toContain("soy");
+      expect((data(await callTool(sClient,"view_cart",{})).items as unknown[])).toHaveLength(0);
+    }finally{await sClient.close();}
+  });
+
+  it("supports HTTP-only cookie authentication on /mcp with strict Origin CSRF enforcement",async()=>{
+    const email=`mcp-cookie-${randomUUID()}@test.local`;
+    const signupRes=await fetch(`${baseUrl}/api/auth/signup`,{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({name:"Cookie User",email,password:"secure-password-99",confirm_password:"secure-password-99",city:"Bengaluru",address:"10 Church Street"})
+    });
+    expect(signupRes.status).toBe(201);
+    const setCookie=signupRes.headers.get("set-cookie");
+    expect(setCookie).toBeTruthy();
+    const cookie=setCookie!.split(";")[0];
+
+    const body=JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"view_cart",arguments:{}}});
+    const blockedOrigin=await fetch(`${baseUrl}/mcp`,{
+      method:"POST",
+      headers:{"Content-Type":"application/json","Accept":"application/json, text/event-stream",Cookie:cookie,Origin:"https://evil.example"},
+      body
+    });
+    expect(blockedOrigin.status).toBe(403);
+
+    const allowed=await fetch(`${baseUrl}/mcp`,{
+      method:"POST",
+      headers:{"Content-Type":"application/json","Accept":"application/json, text/event-stream",Cookie:cookie,Origin:"http://localhost:5173"},
+      body
+    });
+    expect(allowed.status).toBe(200);
+    const match= (await allowed.text()).match(/^data: (.+)$/m);
+    expect(match).toBeTruthy();
+    const parsed=JSON.parse(match![1]);
+    expect(parsed.result.structuredContent).toMatchObject({items:[],subtotal:0,delivery_fee:0,total:0});
+  });
 });

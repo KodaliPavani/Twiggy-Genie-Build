@@ -1,5 +1,5 @@
 import * as commerce from "./commerce.js";
-import { activeBudgetFor, getConversationContext, mergeSearchFilters, recordDisplayedResults, resetConversation, resetSearchContext, saveConversationContext, type ConversationContext } from "./conversation.js";
+import { activeBudgetFor, budgetSummaryFor, getConversationContext, mergeSearchFilters, recordDisplayedResults, resetConversation, resetSearchContext, saveConversationContext, type ConversationContext } from "./conversation.js";
 import { extractIntentWithModel, type ExtractedIntent, type ResultType, type SearchFilters } from "./intent.js";
 
 const pageSize=10;
@@ -96,7 +96,7 @@ export async function processMessage(userId:string,message:string,conversationId
   context.history.push({role:"assistant",content:String(result.reply||""),intent:result.intent});
   if(context.history.length>24)context.history=context.history.slice(-24);
   saveConversationContext(userId,context);
-  return {...result,conversation_id:context.conversationId};
+  return {...result,conversation_id:context.conversationId,budget:budgetSummaryFor(userId,context)};
 }
 
 async function processMessageWithContext(userId:string,message:string,context:ConversationContext,requestId?:string) {
@@ -114,7 +114,8 @@ async function processMessageWithContext(userId:string,message:string,context:Co
   }
   if(plan.intent==="TRACK_ORDER") {
     const orders=commerce.listOrders(userId) as any[];
-    return {intent:plan.intent,reply:orders.length?`Your latest order is ${orders[0].status}.`:"You do not have an order to track.",tool_activity:["Tracking order"]};
+    const latest=orders.length?commerce.getOrder(userId,String(orders[0].id)):undefined;
+    return {intent:plan.intent,reply:latest?`Your latest order (${latest.id}) is ${latest.status}.`:"You do not have an order to track.",order:latest,tool_activity:["Tracking order"]};
   }
   if(plan.intent==="CANCEL_ORDER") {
     const orders=commerce.listOrders(userId) as any[];
@@ -124,15 +125,27 @@ async function processMessageWithContext(userId:string,message:string,context:Co
   }
   if(plan.intent==="VIEW_CART") {
     const cart=commerce.viewCart(userId);
-    return {intent:plan.intent,reply:cart.items.length?`Your current cart total is ₹${cart.total}. Here is the cart.`:"Your cart is empty. The total is ₹0.",cart,tool_activity:["Retrieving cart"]};
+    const budget=budgetSummaryFor(userId,context);
+    const budgetText=budget.active_budget!=null
+      ? budget.source==="request"
+        ? ` Active order limit: ₹${budget.active_budget.toLocaleString("en-IN")} (current request budget${budget.profile_default_budget!=null?`; profile default: ₹${budget.profile_default_budget.toLocaleString("en-IN")}`:""}).`
+        : ` Active order limit: ₹${budget.active_budget.toLocaleString("en-IN")} (profile default budget).`
+      : "";
+    return {intent:plan.intent,reply:(cart.items.length?`Your current cart total is ₹${cart.total}. Here is the cart.`:"Your cart is empty. The total is ₹0.")+budgetText,cart,tool_activity:["Retrieving cart"]};
   }
   if(plan.intent==="PREVIEW_ORDER") {
     try{
       const preview=commerce.previewOrder(userId,activeBudgetFor(userId,context.budget,context));
+      const budget=budgetSummaryFor(userId,context);
+      const budgetLine=budget.active_budget!=null
+        ? budget.source==="request"
+          ? ` Active order limit: ₹${budget.active_budget.toLocaleString("en-IN")} (current request budget${budget.profile_default_budget!=null?`; profile default: ₹${budget.profile_default_budget.toLocaleString("en-IN")}`:""}).`
+          : ` Active order limit: ₹${budget.active_budget.toLocaleString("en-IN")} (profile default budget).`
+        : " The active budget applies to the final payable amount.";
       context.pendingConfirmationId=preview.confirmation_id;
       context.awaitingConfirmation=true;
       saveConversationContext(userId,context);
-      return {intent:plan.intent,reply:`Review: food subtotal ₹${preview.subtotal} + delivery fee ₹${preview.delivery_fee} = final payable amount ₹${preview.total}. The active budget applies to the final payable amount.${preview.requires_reconfirmation?" This order is above ₹2,000 and needs explicit reconfirmation.":""}`,preview,tool_activity:["Validating cart","Generating secure order preview"]};
+      return {intent:plan.intent,reply:`Review: food subtotal ₹${preview.subtotal} + delivery fee ₹${preview.delivery_fee} = final payable amount ₹${preview.total}.${budgetLine}${preview.requires_reconfirmation?" This order is above ₹2,000 and needs explicit reconfirmation.":""}`,preview,tool_activity:["Validating cart","Generating secure order preview"]};
     }catch(error:any){return {intent:plan.intent,reply:errorReply(error),tool_activity:["Order preview rejected"]};}
   }
   if(plan.intent==="CONFIRM_ORDER") {
@@ -141,7 +154,7 @@ async function processMessageWithContext(userId:string,message:string,context:Co
       const order=commerce.placeOrder(userId,context.pendingConfirmationId);
       context.pendingConfirmationId=undefined;context.selectedDishId=undefined;context.awaitingConfirmation=false;
       saveConversationContext(userId,context);
-      return {intent:plan.intent,reply:`Order placed successfully. Status: ${order.status}.`,order,tool_activity:["Explicit confirmation received","Placing order"]};
+      return {intent:plan.intent,reply:`Order placed successfully. Order ID: ${order.id}. Status: ${order.status}.`,order,tool_activity:["Explicit confirmation received","Placing order"]};
     }catch(error:any){    context.pendingConfirmationId=undefined;context.awaitingConfirmation=false;saveConversationContext(userId,context);return {intent:plan.intent,reply:errorReply(error),tool_activity:["Order placement rejected"]};}
   }
   if(plan.intent==="UPDATE_QUANTITY") {
@@ -264,11 +277,11 @@ async function processMessageWithContext(userId:string,message:string,context:Co
 
 export function addRecommendedDish(userId:string,dishId:string,conversationId?:string,requestId?:string) {
   const context=getConversationContext(userId,conversationId);
-  if(!context.options.includes(dishId)||context.resultType!=="dishes")throw Object.assign(new Error("That dish is not in your current recommendation list"),{status:400});
+  if((!context.options.includes(dishId)&&!context.resultIds.includes(dishId))||context.resultType!=="dishes")throw Object.assign(new Error("That dish is not in your current recommendation list"),{status:400});
   const cart=commerce.addToCart(userId,dishId,1,activeBudgetFor(userId,context.budget,context),requestId);
   context.selectedDishId=dishId;context.selectedItems=[...new Set([...context.selectedItems,dishId])];
   context.pendingConfirmationId=undefined;context.awaitingConfirmation=false;saveConversationContext(userId,context);
-  return {cart,dish:cart.items.find(item=>item.id===dishId),conversation_id:context.conversationId};
+  return {cart,dish:cart.items.find(item=>item.id===dishId),conversation_id:context.conversationId,budget:budgetSummaryFor(userId,context)};
 }
 
 function renderRestaurantMenu(userId:string,context:ConversationContext,restaurantId:string) {

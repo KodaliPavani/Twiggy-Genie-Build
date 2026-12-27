@@ -77,7 +77,7 @@ export function mergeSearchFilters(current:SearchFilters|undefined,incoming:Sear
 }
 
 export function resetSearchContext(context:ConversationContext,budget?:number) {
-  context.budget=budget;
+  if(budget!==undefined)context.budget=budget;
   context.resultType=undefined;context.searchFilters=undefined;context.restaurantIds=[];
   context.resultIds=[];context.options=[];context.lastDisplayedResults=[];context.selectedItems=[];
   context.selectedDishId=undefined;context.selectedRestaurantId=undefined;context.page=0;context.totalResults=0;
@@ -165,6 +165,27 @@ export function setConversationBudget(userId:string,budget:number,conversationId
   context.budget=budget;
   saveConversationContext(userId,context);
   return context;
+}
+
+export type BudgetSummary = {
+  profile_default_budget: number | null;
+  request_budget: number | null;
+  active_budget: number | null;
+  source: "request" | "profile" | "none";
+};
+
+export function budgetSummaryFor(userId:string,context?:ConversationContext):BudgetSummary {
+  const activeContext=context??getConversationContext(userId);
+  const profile=profileFor(userId);
+  const profileDefault=profile?.budget==null?null:Number(profile.budget);
+  const requestBudget=activeContext.budget==null?null:Number(activeContext.budget);
+  if(requestBudget!=null){
+    return {profile_default_budget:profileDefault,request_budget:requestBudget,active_budget:requestBudget,source:"request"};
+  }
+  if(profileDefault!=null){
+    return {profile_default_budget:profileDefault,request_budget:null,active_budget:profileDefault,source:"profile"};
+  }
+  return {profile_default_budget:null,request_budget:null,active_budget:null,source:"none"};
 }
 
 export function activeBudgetFor(userId:string,explicitBudget?:number,context?:ConversationContext) {

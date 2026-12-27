@@ -460,4 +460,239 @@ describe("Twiggy core",()=>{
     expect(replay.body.items).toHaveLength(1);
     expect(replay.body.items[0].quantity).toBe(1);
   });
+
+  it("handles ₹184 Schezwan Fried Rice under ₹300 without false duplicate adds and keeps rejected adds non-corrupting",async()=>{
+    const app=createApp();
+    const r3=await request(app).get("/api/restaurants/R003");
+    expect(r3.status).toBe(200);
+    const tokenValue=await token("veg",[],r3.body.city,300);
+    const headers={Authorization:`Bearer ${tokenValue}`};
+    await request(app).put("/api/profile").set(headers).send({city:r3.body.city,lat:r3.body.lat,lng:r3.body.lng,address:"12 MG Road"});
+
+    // Search and add D0062 (₹184) -> total ₹224 under ₹300 budget
+    const first=await request(app).post("/api/cart/items").set(headers).send({dish_id:"D0062",quantity:1});
+    expect(first.status).toBe(201);
+    expect(first.body.subtotal).toBe(184);
+    expect(first.body.delivery_fee).toBe(40);
+    expect(first.body.total).toBe(224);
+
+    // Search phrasing "I want vegetarian food under ₹300" must NOT trigger ADD_TO_CART
+    const followSearch=await request(app).post("/api/agent/message").set(headers)
+      .send({message:"I want vegetarian food under ₹300"});
+    expect(followSearch.status).toBe(200);
+    expect(followSearch.body.intent).toBe("SEARCH_BY_PRICE");
+    expect(followSearch.body.reply).not.toContain("₹408");
+
+    // Explicit second add under ₹300 is rejected clearly (₹368 + ₹40 = ₹408) without corrupting cart
+    const duplicate=await request(app).post("/api/cart/items").set(headers).send({dish_id:"D0062",quantity:1});
+    expect(duplicate.status).toBe(400);
+    expect(duplicate.body.error).toContain("already 1 in cart");
+    expect(duplicate.body.error).toContain("₹224");
+    expect(duplicate.body.error).toContain("₹408");
+    expect(duplicate.body.error).toContain("final order budget of ₹300");
+
+    const cartAfter=(await request(app).get("/api/cart").set(headers)).body;
+    expect(cartAfter.items).toHaveLength(1);
+    expect(cartAfter.items[0].quantity).toBe(1);
+    expect(cartAfter.subtotal).toBe(184);
+    expect(cartAfter.total).toBe(224);
+  });
+
+  it("enforces profile budget precedence (₹1,000 default, ₹300 and ₹500 request overrides, persistence, and new chat restore)",async()=>{
+    const app=createApp();
+    const r3=await request(app).get("/api/restaurants/R003");
+    const tokenValue=await token("veg",[],r3.body.city,1000);
+    const headers={Authorization:`Bearer ${tokenValue}`};
+    await request(app).put("/api/profile").set(headers).send({city:r3.body.city,lat:r3.body.lat,lng:r3.body.lng});
+
+    // 1. Profile budget ₹1,000 with no request budget
+    const initialCart=await request(app).get("/api/cart").set(headers);
+    expect(initialCart.status).toBe(200);
+    expect(initialCart.body.budget).toEqual({
+      profile_default_budget:1000,
+      request_budget:null,
+      active_budget:1000,
+      source:"profile"
+    });
+    const noBudgetSearch=await request(app).post("/api/agent/message").set(headers)
+      .send({message:"Show me vegetarian food"});
+    expect(noBudgetSearch.status).toBe(200);
+    const chatId=noBudgetSearch.body.conversation_id as string;
+    expect(noBudgetSearch.body.budget).toEqual({
+      profile_default_budget:1000,
+      request_budget:null,
+      active_budget:1000,
+      source:"profile"
+    });
+    expect(noBudgetSearch.body.options.every((d:any)=>d.price+40<=1000)).toBe(true);
+
+    // 2. Profile budget ₹1,000 with request budget ₹300 (does not overwrite profile budget)
+    const under300=await request(app).post("/api/agent/message").set(headers)
+      .send({message:"A spicy meal under ₹300",conversation_id:chatId});
+    expect(under300.status).toBe(200);
+    expect(under300.body.budget).toEqual({
+      profile_default_budget:1000,
+      request_budget:300,
+      active_budget:300,
+      source:"request"
+    });
+    expect(under300.body.options.every((d:any)=>d.price+40<=300)).toBe(true);
+    expect((await request(app).get("/api/profile").set(headers)).body.budget).toBe(1000);
+
+    // Active budget persists across subsequent non-budget search in the same conversation
+    const followUp=await request(app).post("/api/agent/message").set(headers)
+      .send({message:"Show me vegetarian food",conversation_id:chatId});
+    expect(followUp.status).toBe(200);
+    expect(followUp.body.budget).toEqual({
+      profile_default_budget:1000,
+      request_budget:300,
+      active_budget:300,
+      source:"request"
+    });
+    expect(followUp.body.options.every((d:any)=>d.price+40<=300)).toBe(true);
+
+    // Cart GET with conversation_id reflects the active ₹300 limit
+    const cartDuring300=await request(app).get(`/api/cart?conversation_id=${chatId}`).set(headers);
+    expect(cartDuring300.body.budget.active_budget).toBe(300);
+
+    // Cart total within active ₹300 budget (₹184 + ₹40 = ₹224) is accepted
+    const addedOne=await request(app).post("/api/cart/items").set(headers)
+      .send({dish_id:"D0062",quantity:1,conversation_id:chatId});
+    expect(addedOne.status).toBe(201);
+    expect(addedOne.body.total).toBe(224);
+    expect(addedOne.body.budget.active_budget).toBe(300);
+
+    // Addition exceeding active ₹300 budget (₹368 + ₹40 = ₹408 > ₹300) is rejected without modifying cart
+    const rejectedTwo=await request(app).post("/api/cart/items").set(headers)
+      .send({dish_id:"D0062",quantity:1,conversation_id:chatId});
+    expect(rejectedTwo.status).toBe(400);
+    const unchangedCart=await request(app).get(`/api/cart?conversation_id=${chatId}`).set(headers);
+    expect(unchangedCart.body.items).toHaveLength(1);
+    expect(unchangedCart.body.items[0].quantity).toBe(1);
+    expect(unchangedCart.body.total).toBe(224);
+
+    // 3. Profile budget ₹1,000 with request budget ₹500 (updates active order limit, not profile)
+    const under500=await request(app).post("/api/agent/message").set(headers)
+      .send({message:"Show me vegetarian food under ₹500",conversation_id:chatId});
+    expect(under500.status).toBe(200);
+    expect(under500.body.budget).toEqual({
+      profile_default_budget:1000,
+      request_budget:500,
+      active_budget:500,
+      source:"request"
+    });
+    expect((await request(app).get("/api/profile").set(headers)).body.budget).toBe(1000);
+
+    // Under ₹500, adding a 2nd D0062 (₹368 + ₹40 = ₹408 <= ₹500) succeeds
+    const addedTwo=await request(app).post("/api/cart/items").set(headers)
+      .send({dish_id:"D0062",quantity:1,conversation_id:chatId});
+    expect(addedTwo.status).toBe(201);
+    expect(addedTwo.body.items[0].quantity).toBe(2);
+    expect(addedTwo.body.total).toBe(408);
+
+    // Adding a 3rd D0062 (₹552 + ₹40 = ₹592 > ₹500) is rejected without corrupting cart
+    const rejectedThree=await request(app).post("/api/cart/items").set(headers)
+      .send({dish_id:"D0062",quantity:1,conversation_id:chatId});
+    expect(rejectedThree.status).toBe(400);
+    expect((await request(app).get(`/api/cart?conversation_id=${chatId}`).set(headers)).body.items[0].quantity).toBe(2);
+
+    // 4. Starting a new chat restores the saved profile default budget (₹1,000)
+    const reset=await request(app).post("/api/agent/reset").set(headers).send({});
+    expect(reset.status).toBe(200);
+    expect(reset.body.conversation_id).not.toBe(chatId);
+    expect(reset.body.budget).toEqual({
+      profile_default_budget:1000,
+      request_budget:null,
+      active_budget:1000,
+      source:"profile"
+    });
+    const newChatCart=await request(app).get(`/api/cart?conversation_id=${reset.body.conversation_id}`).set(headers);
+    expect(newChatCart.body.budget).toEqual({
+      profile_default_budget:1000,
+      request_budget:null,
+      active_budget:1000,
+      source:"profile"
+    });
+    // Now adding a 3rd D0062 (₹552 + ₹40 = ₹592 <= ₹1,000) succeeds under the restored profile budget
+    const allowedInNewChat=await request(app).post("/api/cart/items").set(headers)
+      .send({dish_id:"D0062",quantity:1,conversation_id:reset.body.conversation_id});
+    expect(allowedInNewChat.status).toBe(201);
+    expect(allowedInNewChat.body.items[0].quantity).toBe(3);
+    expect(allowedInNewChat.body.total).toBe(592);
+    expect((await request(app).get("/api/profile").set(headers)).body.budget).toBe(1000);
+  });
+
+  it("supports enriched order list, details, tracking, cancellation, reorder validation, and user isolation",async()=>{
+    const app=createApp();
+    const r3=await request(app).get("/api/restaurants/R003");
+    const userAToken=await token("veg",[],r3.body.city,1000);
+    const userBToken=await token("veg",[],r3.body.city,1000);
+    const userA={Authorization:`Bearer ${userAToken}`};
+    const userB={Authorization:`Bearer ${userBToken}`};
+    await request(app).put("/api/profile").set(userA).send({city:r3.body.city,lat:r3.body.lat,lng:r3.body.lng,address:"12 MG Road"});
+    await request(app).put("/api/profile").set(userB).send({city:r3.body.city,lat:r3.body.lat,lng:r3.body.lng,address:"99 Brigade Road"});
+
+    // Empty state for new user
+    expect((await request(app).get("/api/orders").set(userA)).body).toEqual([]);
+
+    // Place Order 1 (active)
+    await request(app).post("/api/cart/items").set(userA).send({dish_id:"D0062",quantity:1});
+    const prev1=await request(app).post("/api/orders/preview").set(userA).send({});
+    const order1=await request(app).post("/api/orders").set(userA).send({confirmation_id:prev1.body.confirmation_id});
+    expect(order1.status).toBe(201);
+
+    // Place Order 2 and cancel it
+    await request(app).post("/api/cart/items").set(userA).send({dish_id:"D0062",quantity:2});
+    const prev2=await request(app).post("/api/orders/preview").set(userA).send({});
+    const order2=await request(app).post("/api/orders").set(userA).send({confirmation_id:prev2.body.confirmation_id});
+    expect(order2.status).toBe(201);
+    const cancelled=await request(app).post(`/api/orders/${order2.body.id}/cancel`).set(userA).send({});
+    expect(cancelled.status).toBe(200);
+    expect(cancelled.body.status).toBe("CANCELLED");
+
+    // GET /api/orders returns enriched orders belonging strictly to userA (active + cancelled)
+    const listA=await request(app).get("/api/orders").set(userA);
+    expect(listA.status).toBe(200);
+    expect(listA.body).toHaveLength(2);
+    const listedActive=listA.body.find((o:any)=>o.id===order1.body.id);
+    const listedCancelled=listA.body.find((o:any)=>o.id===order2.body.id);
+    expect(listedActive.restaurant_name).toBe(r3.body.name);
+    expect(listedActive.items).toHaveLength(1);
+    expect(listedActive.items[0]).toMatchObject({dish_id:"D0062",quantity:1,unit_price:184,current_price:184});
+    expect(listedActive.subtotal).toBe(184);
+    expect(listedActive.delivery_fee).toBe(40);
+    expect(listedActive.total).toBe(224);
+    expect(listedActive.history.map((h:any)=>h.status)).toEqual(["PLACED"]);
+    expect(listedCancelled.status).toBe("CANCELLED");
+    expect(listedCancelled.history.map((h:any)=>h.status)).toEqual(["PLACED","CANCELLED"]);
+
+    // User isolation: userB cannot list, view details, or cancel userA's orders
+    expect((await request(app).get("/api/orders").set(userB)).body).toEqual([]);
+    expect((await request(app).get(`/api/orders/${order1.body.id}`).set(userB)).status).toBe(404);
+    expect((await request(app).post(`/api/orders/${order1.body.id}/cancel`).set(userB).send({})).status).toBe(404);
+
+    // Individual order details and tracking return latest backend status
+    const detail=await request(app).get(`/api/orders/${order1.body.id}`).set(userA);
+    expect(detail.status).toBe(200);
+    expect(detail.body.id).toBe(order1.body.id);
+    expect(detail.body.status).toBe("PLACED");
+
+    // Reorder adds items to cart after validating restrictions (does NOT auto-place)
+    const ordersBeforeReorder=(await request(app).get("/api/orders").set(userA)).body.length;
+    const reorder=await request(app).post("/api/cart/items").set(userA)
+      .send({dish_id:detail.body.items[0].dish_id,quantity:detail.body.items[0].quantity});
+    expect(reorder.status).toBe(201);
+    expect(reorder.body.items[0].id).toBe("D0062");
+    expect(reorder.body.total).toBe(224);
+    expect((await request(app).get("/api/orders").set(userA)).body.length).toBe(ordersBeforeReorder);
+
+    // Reorder enforces updated allergen restrictions (soy allergen blocks D0062)
+    await request(app).delete("/api/cart").set(userA);
+    await request(app).put("/api/profile").set(userA).send({allergens:["soy"]});
+    const blockedReorder=await request(app).post("/api/cart/items").set(userA)
+      .send({dish_id:detail.body.items[0].dish_id,quantity:detail.body.items[0].quantity});
+    expect(blockedReorder.status).toBe(400);
+    expect(blockedReorder.body.error.toLowerCase()).toContain("soy");
+    expect((await request(app).get("/api/cart").set(userA)).body.items).toHaveLength(0);
+  });
 });

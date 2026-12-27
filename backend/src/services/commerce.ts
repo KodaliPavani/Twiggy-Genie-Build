@@ -354,13 +354,6 @@ export function addToCart(userId: string, dishId: string, quantity: number, expl
   if (!restaurant.is_open) throw Object.assign(new Error("Restaurant is closed"), {status:409});
   const violation = validateDish(userId,dish);
   if (violation) throw Object.assign(new Error(violation), {status:400, code:"CONSTRAINT_VIOLATION"});
-  const cart = viewCart(userId);
-  const budget = activeBudgetFor(userId,explicitBudget);
-  const newSubtotal=cart.subtotal+dish.price*quantity;
-  const newTotal=newSubtotal+DELIVERY_FEE;
-  if (budget != null && newTotal > budget) {
-    throw Object.assign(new Error(`Adding this item would make the final payable amount ₹${newTotal} (food subtotal ₹${newSubtotal} + delivery fee ₹${DELIVERY_FEE}), above your final order budget of ₹${budget}`), {status:400, code:"BUDGET_EXCEEDED"});
-  }
   db.exec("BEGIN IMMEDIATE");
   try{
     const repeated=requestId?db.prepare("SELECT dish_id,quantity FROM cart_add_requests WHERE user_id=? AND request_id=?").get(userId,requestId) as AnyRow|undefined:undefined;
@@ -368,6 +361,17 @@ export function addToCart(userId: string, dishId: string, quantity: number, expl
       db.exec("ROLLBACK");
       if(repeated.dish_id!==dishId||Number(repeated.quantity)!==quantity)throw Object.assign(new Error("Idempotency key was already used for a different cart action"),{status:409});
       return viewCart(userId);
+    }
+    const cart = viewCart(userId);
+    const budget = activeBudgetFor(userId,explicitBudget);
+    const existing=cart.items.find(item=>item.id===dishId);
+    const newSubtotal=cart.subtotal+dish.price*quantity;
+    const newTotal=newSubtotal+DELIVERY_FEE;
+    if (budget != null && newTotal > budget) {
+      const message=existing
+        ? `Adding ${quantity} more ${dish.name} (already ${existing.quantity} in cart, current total ₹${cart.total}) would make quantity ${existing.quantity+quantity} with a final payable amount of ₹${newTotal} (food subtotal ₹${newSubtotal} + delivery fee ₹${DELIVERY_FEE}), above your final order budget of ₹${budget}`
+        : `Adding ${dish.name} would make the final payable amount ₹${newTotal} (food subtotal ₹${newSubtotal} + delivery fee ₹${DELIVERY_FEE}), above your final order budget of ₹${budget}`;
+      throw Object.assign(new Error(message), {status:400, code:"BUDGET_EXCEEDED"});
     }
     db.prepare(`INSERT INTO cart_items(id,cart_id,dish_id,quantity) VALUES(?,?,?,?)
       ON CONFLICT(cart_id,dish_id) DO UPDATE SET quantity=quantity+excluded.quantity`)
@@ -382,21 +386,29 @@ export function addToCart(userId: string, dishId: string, quantity: number, expl
 
 export function updateCartItem(userId: string, itemId: string, quantity: number, explicitBudget?:number) {
   if (!Number.isInteger(quantity) || quantity < 1) throw Object.assign(new Error("Quantity must be at least 1"), {status:400});
-  const cart = cartFor(userId);
-  const owned = db.prepare("SELECT * FROM cart_items WHERE id=? AND cart_id=?").get(itemId,cart.id);
-  if (!owned) throw Object.assign(new Error("Cart item not found"), {status:404});
-  const dish = db.prepare("SELECT * FROM dishes WHERE id=?").get(owned.dish_id) as AnyRow;
-  const restaurant = db.prepare("SELECT * FROM restaurants WHERE id=?").get(dish.restaurant_id) as AnyRow;
-  if (!restaurant.is_open) throw Object.assign(new Error("Restaurant is closed"), {status:409});
-  const violation = validateDish(userId,dish);
-  if (violation) throw Object.assign(new Error(violation), {status:400,code:"CONSTRAINT_VIOLATION"});
-  if(!isRestaurantServiceable(userId,restaurant))throw Object.assign(new Error("This restaurant is outside your delivery area"),{status:409,code:"DELIVERY_UNAVAILABLE"});
-  const cartTotal = viewCart(userId).subtotal - Number(dish.price)*Number(owned.quantity) + Number(dish.price)*quantity + DELIVERY_FEE;
-  const budget = activeBudgetFor(userId,explicitBudget);
-  if (budget != null && cartTotal > budget) throw Object.assign(new Error(`Updated final payable amount ₹${cartTotal} would exceed your final order budget of ₹${budget}`), {status:400,code:"BUDGET_EXCEEDED"});
-  db.prepare("UPDATE cart_items SET quantity=? WHERE id=?").run(quantity,itemId);
-  db.prepare("UPDATE confirmations SET used=1 WHERE user_id=? AND used=0").run(userId);
-  db.prepare("UPDATE carts SET updated_at=CURRENT_TIMESTAMP WHERE user_id=?").run(userId);
+  db.exec("BEGIN IMMEDIATE");
+  try{
+    const cart = cartFor(userId);
+    const owned = db.prepare("SELECT * FROM cart_items WHERE id=? AND cart_id=?").get(itemId,cart.id);
+    if (!owned) throw Object.assign(new Error("Cart item not found"), {status:404});
+    const dish = db.prepare("SELECT * FROM dishes WHERE id=?").get(owned.dish_id) as AnyRow;
+    const restaurant = db.prepare("SELECT * FROM restaurants WHERE id=?").get(dish.restaurant_id) as AnyRow;
+    if (!restaurant.is_open) throw Object.assign(new Error("Restaurant is closed"), {status:409});
+    const violation = validateDish(userId,dish);
+    if (violation) throw Object.assign(new Error(violation), {status:400,code:"CONSTRAINT_VIOLATION"});
+    if(!isRestaurantServiceable(userId,restaurant))throw Object.assign(new Error("This restaurant is outside your delivery area"),{status:409,code:"DELIVERY_UNAVAILABLE"});
+    const currentCart = viewCart(userId);
+    const newSubtotal = currentCart.subtotal - Number(dish.price)*Number(owned.quantity) + Number(dish.price)*quantity;
+    const cartTotal = newSubtotal + DELIVERY_FEE;
+    const budget = activeBudgetFor(userId,explicitBudget);
+    if (budget != null && cartTotal > budget) {
+      throw Object.assign(new Error(`Updating ${dish.name} to quantity ${quantity} would make the final payable amount ₹${cartTotal} (food subtotal ₹${newSubtotal} + delivery fee ₹${DELIVERY_FEE}), above your final order budget of ₹${budget}`), {status:400,code:"BUDGET_EXCEEDED"});
+    }
+    db.prepare("UPDATE cart_items SET quantity=? WHERE id=?").run(quantity,itemId);
+    db.prepare("UPDATE confirmations SET used=1 WHERE user_id=? AND used=0").run(userId);
+    db.prepare("UPDATE carts SET updated_at=CURRENT_TIMESTAMP WHERE user_id=?").run(userId);
+    db.exec("COMMIT");
+  }catch(error){db.exec("ROLLBACK");throw error;}
   return viewCart(userId);
 }
 
@@ -432,6 +444,20 @@ export function previewOrder(userId: string, explicitBudget?:number) {
   if (budget != null && cart.total > budget) {
     throw Object.assign(new Error(`Final payable amount ₹${cart.total} exceeds your final order budget ₹${budget}`), {status:400, code:"BUDGET_EXCEEDED"});
   }
+  const profile = profileFor(userId);
+  const location = resolveDeliveryLocation(userId);
+  const deliveryAddress = String(profile?.address || "").trim() || null;
+  const deliveryCity = String(profile?.city || location.city || "").trim() || null;
+  const warnings: string[] = [];
+  if (cart.total > 2000) {
+    warnings.push("This order exceeds ₹2,000 and requires explicit reconfirmation before placement.");
+  }
+  if (cart.estimated_delivery_time_approximate) {
+    warnings.push("ETA is approximate because exact delivery coordinates are not set in your profile.");
+  }
+  if (!deliveryAddress) {
+    warnings.push("No street address is saved in your profile. Please verify your delivery location before confirming.");
+  }
   const raw = crypto.randomBytes(32).toString("hex");
   const hash = crypto.createHash("sha256").update(raw).digest("hex");
   const ttl = Number(process.env.CONFIRMATION_TTL_MINUTES || 10);
@@ -441,8 +467,10 @@ export function previewOrder(userId: string, explicitBudget?:number) {
   db.prepare("INSERT INTO confirmations(id,user_id,hash,cart_snapshot,total,expires_at,used,budget_limit,budget_enforced) VALUES(?,?,?,?,?,?,0,?,?)")
     .run(uuid(),userId,hash,snapshot,cart.total,expiresAt,budget??null,budget==null?0:1);
   return { confirmation_id:raw, items:cart.items, subtotal:cart.subtotal, delivery_fee:cart.delivery_fee,
-    total:cart.total, estimated_delivery_time:cart.estimated_delivery_time, expiry_time:expiresAt,
-    requires_reconfirmation:cart.total>2000,budget_limit:budget??null,budget_applies_to:"final_payable" };
+    total:cart.total, estimated_delivery_time:cart.estimated_delivery_time,
+    estimated_delivery_time_approximate:cart.estimated_delivery_time_approximate,
+    delivery_address:deliveryAddress, delivery_city:deliveryCity, warnings,
+    expiry_time:expiresAt, requires_reconfirmation:cart.total>2000,budget_limit:budget??null,budget_applies_to:"final_payable" };
 }
 
 export function placeOrder(userId: string, confirmationId: string) {
@@ -489,15 +517,18 @@ export function placeOrder(userId: string, confirmationId: string) {
 export function getOrder(userId: string, orderId: string): AnyRow {
   const order = db.prepare("SELECT * FROM orders WHERE id=? AND user_id=?").get(orderId,userId) as AnyRow | undefined;
   if (!order) throw Object.assign(new Error("Order not found"), {status:404});
-  const items = db.prepare(`SELECT oi.*,d.name,d.veg_type,d.allergens,r.name AS restaurant_name
+  const items = db.prepare(`SELECT oi.*,d.name,d.veg_type,d.allergens,d.price AS current_price,r.name AS restaurant_name,r.is_open AS restaurant_is_open
     FROM order_items oi JOIN dishes d ON d.id=oi.dish_id JOIN restaurants r ON r.id=d.restaurant_id
     WHERE oi.order_id=?`).all(orderId) as AnyRow[];
   const history = db.prepare("SELECT * FROM order_status_history WHERE order_id=? ORDER BY changed_at,rowid").all(orderId);
-  return {...order,items:items.map(i=>({...i,allergens:JSON.parse(i.allergens||"[]")})),history};
+  const formattedItems: AnyRow[] = items.map(i=>({...i,allergens:JSON.parse(i.allergens||"[]"),restaurant_is_open:Boolean(i.restaurant_is_open)}));
+  const restaurantNames = [...new Set(formattedItems.map(i=>String(i.restaurant_name)).filter(Boolean))];
+  return {...order,restaurant_name:restaurantNames.join(", "),items:formattedItems,history};
 }
 
 export function listOrders(userId: string) {
-  return db.prepare("SELECT * FROM orders WHERE user_id=? ORDER BY created_at DESC").all(userId);
+  const rows = db.prepare("SELECT id FROM orders WHERE user_id=? ORDER BY created_at DESC, rowid DESC").all(userId) as {id:string}[];
+  return rows.map(row=>getOrder(userId,row.id));
 }
 
 export function cancelOrder(userId: string, orderId: string) {

@@ -6,7 +6,7 @@ import { auth } from "./middleware/auth.js";
 import { SESSION_COOKIE_NAME, evalToken, login, revokeSession, signup } from "./services/auth.js";
 import { db } from "./data/db.js";
 import * as commerce from "./services/commerce.js";
-import { activeBudgetFor, getConversationContext } from "./services/conversation.js";
+import { activeBudgetFor, budgetSummaryFor, getConversationContext } from "./services/conversation.js";
 import { mountMcp } from "./mcp.js";
 import { addRecommendedDish, clearAgentConversation, processMessage, showRestaurantMenu } from "./services/agent.js";
 
@@ -162,19 +162,37 @@ export function createApp() {
     res.json({...d,jain_friendly:Boolean(d.jain_friendly),allergens:JSON.parse(d.allergens||"[]"),is_open:Boolean(d.is_open)});
   });
 
-  app.get("/api/cart",auth,(req,res)=>res.json(commerce.viewCart((req as any).userId)));
+  const optionalConversationId=(value:unknown)=>{
+    const raw=Array.isArray(value)?value[0]:value;
+    if(typeof raw!=="string"||!raw.trim())return undefined;
+    const parsed=z.string().uuid().safeParse(raw);
+    return parsed.success?parsed.data:undefined;
+  };
+  app.get("/api/cart",auth,(req,res)=>{
+    const userId=(req as any).userId;
+    const context=getConversationContext(userId,optionalConversationId(req.query.conversation_id));
+    res.json({...commerce.viewCart(userId),budget:budgetSummaryFor(userId,context)});
+  });
   app.post("/api/cart/items",auth,(req,res,next)=>{try{
     const body=z.object({dish_id:z.string(),quantity:z.number().int().positive().default(1),conversation_id:z.string().uuid().optional(),request_id:z.string().uuid().optional()}).parse(req.body);
     const userId=(req as any).userId,context=getConversationContext(userId,body.conversation_id);
-    res.status(201).json(commerce.addToCart(userId,body.dish_id,body.quantity,activeBudgetFor(userId,undefined,context),body.request_id));
+    res.status(201).json({...commerce.addToCart(userId,body.dish_id,body.quantity,activeBudgetFor(userId,undefined,context),body.request_id),budget:budgetSummaryFor(userId,context)});
   }catch(e:any){next(e);}});
   app.put("/api/cart/items/:id",auth,(req,res,next)=>{try{
     const body=z.object({quantity:z.number().int().positive(),conversation_id:z.string().uuid().optional()}).parse(req.body);
     const userId=(req as any).userId,context=getConversationContext(userId,body.conversation_id);
-    res.json(commerce.updateCartItem(userId,String(req.params.id),body.quantity,activeBudgetFor(userId,undefined,context)));
+    res.json({...commerce.updateCartItem(userId,String(req.params.id),body.quantity,activeBudgetFor(userId,undefined,context)),budget:budgetSummaryFor(userId,context)});
   }catch(e:any){next(e);}});
-  app.delete("/api/cart/items/:id",auth,(req,res,next)=>{try{res.json(commerce.removeCartItem((req as any).userId,String(req.params.id)));}catch(e:any){next(e);}});
-  app.delete("/api/cart",auth,(req,res)=>res.json(commerce.clearCart((req as any).userId)));
+  app.delete("/api/cart/items/:id",auth,(req,res,next)=>{try{
+    const userId=(req as any).userId;
+    const context=getConversationContext(userId,optionalConversationId(req.query.conversation_id??req.body?.conversation_id));
+    res.json({...commerce.removeCartItem(userId,String(req.params.id)),budget:budgetSummaryFor(userId,context)});
+  }catch(e:any){next(e);}});
+  app.delete("/api/cart",auth,(req,res)=>{
+    const userId=(req as any).userId;
+    const context=getConversationContext(userId,optionalConversationId(req.query.conversation_id??req.body?.conversation_id));
+    res.json({...commerce.clearCart(userId),budget:budgetSummaryFor(userId,context)});
+  });
 
   app.post("/api/orders/preview",auth,(req,res,next)=>{try{
     const body=z.object({conversation_id:z.string().uuid().optional()}).parse(req.body||{});
@@ -194,8 +212,9 @@ export function createApp() {
   }catch(e:any){next(e);}});
   app.post("/api/agent/reset",auth,(req,res,next)=>{try{
     const body=z.object({conversation_id:z.string().uuid().optional()}).parse(req.body||{});
-    const context=clearAgentConversation((req as any).userId,body.conversation_id);
-    res.json({ok:true,conversation_id:context.conversationId});
+    const userId=(req as any).userId;
+    const context=clearAgentConversation(userId,body.conversation_id);
+    res.json({ok:true,conversation_id:context.conversationId,budget:budgetSummaryFor(userId,context)});
   }catch(e:any){next(e);}});
   app.post("/api/agent/add-option",auth,(req,res,next)=>{try{
     const body=z.object({dish_id:z.string(),conversation_id:z.string().uuid().optional(),request_id:z.string().uuid().optional()}).parse(req.body);

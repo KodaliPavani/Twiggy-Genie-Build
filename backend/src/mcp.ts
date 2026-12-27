@@ -2,9 +2,9 @@ import type { Express, NextFunction, Request, Response } from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { InvalidSessionError, verifyToken } from "./services/auth.js";
+import { InvalidSessionError, SESSION_COOKIE_NAME, verifyToken } from "./services/auth.js";
 import * as commerce from "./services/commerce.js";
-import { activeBudgetFor, getConversationContext, setConversationBudget } from "./services/conversation.js";
+import { activeBudgetFor, budgetSummaryFor, getConversationContext, setConversationBudget } from "./services/conversation.js";
 
 const dishOutputSchema=z.object({
   id:z.string(),restaurant_id:z.string(),name:z.string(),veg_type:z.string(),jain_friendly:z.boolean(),
@@ -17,10 +17,16 @@ const cartItemOutputSchema=z.object({
   is_open:z.boolean(),distance_km:z.union([z.number(),z.null()]),is_deliverable:z.boolean(),eta_minutes:z.union([z.number(),z.null()]),
   eta_is_approximate:z.boolean()
 }).passthrough();
+const budgetSummaryOutputSchema=z.object({
+  profile_default_budget:z.union([z.number(),z.null()]),
+  request_budget:z.union([z.number(),z.null()]),
+  active_budget:z.union([z.number(),z.null()]),
+  source:z.enum(["request","profile","none"])
+}).passthrough();
 const cartOutputSchema=z.object({
   conversation_id:z.string().uuid().optional(),items:z.array(cartItemOutputSchema),subtotal:z.number(),delivery_fee:z.number(),
   total:z.number(),estimated_delivery_time:z.union([z.number(),z.null()]),estimated_delivery_time_approximate:z.boolean(),
-  is_deliverable:z.boolean()
+  is_deliverable:z.boolean(),budget:budgetSummaryOutputSchema.optional()
 }).passthrough();
 const restaurantOutputSchema=z.object({
   id:z.string(),name:z.string(),city:z.string(),cuisine:z.string(),rating:z.number(),is_open:z.boolean(),
@@ -46,6 +52,10 @@ const menuOutputSchema=z.object({
 const previewOutputSchema=z.object({
   conversation_id:z.string().uuid().optional(),confirmation_id:z.string().min(1),items:z.array(cartItemOutputSchema),
   subtotal:z.number(),delivery_fee:z.number(),total:z.number(),estimated_delivery_time:z.union([z.number(),z.null()]),
+  estimated_delivery_time_approximate:z.boolean().optional(),
+  delivery_address:z.union([z.string(),z.null()]).optional(),
+  delivery_city:z.union([z.string(),z.null()]).optional(),
+  warnings:z.array(z.string()).optional(),
   expiry_time:z.string(),requires_reconfirmation:z.boolean(),budget_limit:z.union([z.number(),z.null()]),
   budget_applies_to:z.literal("final_payable")
 }).passthrough();
@@ -65,12 +75,31 @@ function textResult(value:Record<string,unknown>) {
   return { content:[{type:"text" as const,text:JSON.stringify(value)}], structuredContent:value };
 }
 
+function cookieValue(cookieHeader:string|undefined) {
+  const cookie=cookieHeader?.split(";").map(value=>value.trim())
+    .find(value=>value.startsWith(`${SESSION_COOKIE_NAME}=`));
+  if(!cookie)return undefined;
+  try{return decodeURIComponent(cookie.slice(SESSION_COOKIE_NAME.length+1));}
+  catch{return undefined;}
+}
+
 export function mountMcp(app: Express) {
   app.all("/mcp",async(req:Request,res:Response,next:NextFunction)=>{
     const header=req.headers.authorization;
-    if(!header?.startsWith("Bearer ")) return res.status(401).json({error:"Missing bearer token"});
+    const bearer=header?.startsWith("Bearer ")?header.slice(7):undefined;
+    const cookie=header?undefined:cookieValue(req.headers.cookie);
+    const token=bearer||cookie;
+    if(header&&!bearer)return res.status(401).json({error:"Missing bearer token"});
+    if(!token)return res.status(401).json({error:"Missing bearer token"});
+    if(cookie&&!bearer&&!["GET","HEAD","OPTIONS"].includes(req.method)){
+      const allowedOrigins=(process.env.FRONTEND_URL||"http://localhost:5173")
+        .split(",").map(value=>value.trim().replace(/\/$/,""));
+      if(!req.headers.origin||!allowedOrigins.includes(req.headers.origin.replace(/\/$/,""))){
+        return res.status(403).json({error:"Request origin is not allowed"});
+      }
+    }
     let userId:string;
-    try { userId=verifyToken(header.slice(7)).sub; } catch(error) {
+    try { userId=verifyToken(token).sub; } catch(error) {
       if(error instanceof InvalidSessionError)return res.status(401).json({error:"Invalid or expired MCP token"});
       return next(error);
     }
@@ -116,9 +145,12 @@ export function mountMcp(app: Express) {
     });
     server.registerTool("add_to_cart",{description:"Add a dish to the authenticated user's cart",inputSchema:{dish_id:z.string().min(1),quantity:z.number().int().positive(),conversation_id:z.string().uuid().optional(),request_id:z.string().uuid().optional()},outputSchema:cartOutputSchema},async(args)=>{
       const context=getConversationContext(userId,args.conversation_id);
-      return textResult({conversation_id:context.conversationId,...commerce.addToCart(userId,args.dish_id,args.quantity,activeBudgetFor(userId,undefined,context),args.request_id)});
+      return textResult({conversation_id:context.conversationId,...commerce.addToCart(userId,args.dish_id,args.quantity,activeBudgetFor(userId,undefined,context),args.request_id),budget:budgetSummaryFor(userId,context)});
     });
-    server.registerTool("view_cart",{description:"View the authenticated user's cart",inputSchema:{},outputSchema:cartOutputSchema},async()=>textResult(commerce.viewCart(userId)));
+    server.registerTool("view_cart",{description:"View the authenticated user's cart",inputSchema:{conversation_id:z.string().uuid().optional()},outputSchema:cartOutputSchema},async(args)=>{
+      const context=getConversationContext(userId,args.conversation_id);
+      return textResult({conversation_id:context.conversationId,...commerce.viewCart(userId),budget:budgetSummaryFor(userId,context)});
+    });
     server.registerTool("preview_order",{description:"Create a secure, expiring order preview",inputSchema:{conversation_id:z.string().uuid().optional()},outputSchema:previewOutputSchema},async(args)=>{
       const context=getConversationContext(userId,args.conversation_id);
       return textResult({conversation_id:context.conversationId,...commerce.previewOrder(userId,activeBudgetFor(userId,undefined,context))});

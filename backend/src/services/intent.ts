@@ -90,7 +90,7 @@ export function extractIntent(input:string, knownCuisines:string[] = [], previou
   const profileBudgetUpdate=numberAfter(text,/\b(?:set|change|update|increase|raise)\s+(?:my\s+)?(?:profile|default)\s+budget\s+to\s*(?:₹|rs\.?\s*)?([\d,]+)/i);
   const orderBudgetUpdate=numberAfter(text,/\b(?:actually\s+)?(?:increase|raise|set|change|update)\s+(?:my\s+)?(?:(?:active|order)\s+)?budget\s+(?:to|up to)\s*(?:₹|rs\.?\s*)?([\d,]+)/i);
   const explicitBudget=profileBudgetUpdate===undefined
-    ?orderBudgetUpdate??numberAfter(text,/(?:under|below|less than|up to|within)\s*(?:₹|rs\.?\s*)?([\d,]+)|₹\s*([\d,]+)/i)
+    ?orderBudgetUpdate??numberAfter(text,/(?:under|below|less than|up to|within)\s*(?:₹|rs\.?\s*)?([\d,]+)\b(?!\s*(?:mins?|minutes?|hours?|hrs?|km)\b)|₹\s*([\d,]+)/i)
     :undefined;
   const requestedCuisine=knownCuisines.find(cuisine=>text.includes(cuisine.toLowerCase()));
   const cuisineExclusion=/\b(?:exclude|excluding|except|other than|don't show|do not show|without|no)\b/.test(text);
@@ -101,13 +101,16 @@ export function extractIntent(input:string, knownCuisines:string[] = [], previou
   if(/\b(cancel|cancel my order)\b/.test(text)) return intentSchema.parse({intent:"CANCEL_ORDER",isFollowUp:true,explicitBudget,filters});
   if(/\b(track|where is|status of)\b/.test(text)) return intentSchema.parse({intent:"TRACK_ORDER",isFollowUp:true,explicitBudget,filters});
   if(/\b(show|view|what is in)\s+(my\s+)?cart\b|\bwhat(?:'s| is) my total\b|\btotal for (?:my )?cart\b/.test(text)) return intentSchema.parse({intent:"VIEW_CART",isFollowUp:true,explicitBudget,filters});
-  if(/\b(place|checkout|preview)\s+(my\s+)?order\b/.test(text)) return intentSchema.parse({intent:"PREVIEW_ORDER",isFollowUp:true,explicitBudget,filters});
+  if(/\b(?:place|preview)\s+(?:my\s+)?order\b|\bproceed\s+to\s+checkout\b|\bpreview\s+(?:my\s+)?cart\b|\bcheck\s*out(?:\s+(?:my\s+)?(?:order|cart))?\b/.test(text)) return intentSchema.parse({intent:"PREVIEW_ORDER",isFollowUp:true,explicitBudget,filters});
   if(/^show more\b|^more options\b/.test(text)) return intentSchema.parse({intent:"SHOW_MORE",isFollowUp:true,explicitBudget,filters});
   if(/^show (?:me )?(?:the )?previous\b|^previous page\b|^go back\b/.test(text)) return intentSchema.parse({intent:"SHOW_PREVIOUS",isFollowUp:true,explicitBudget,filters});
   if(/\bshow\b.*\bmenu\b/.test(text)) return intentSchema.parse({intent:"SHOW_MENU",isFollowUp:true,explicitBudget,filters});
   if(/\b(remove|delete)\b.*\b(cart|item)\b|^remove (?:that|it)$/.test(text)) return intentSchema.parse({intent:"REMOVE_FROM_CART",isFollowUp:true,explicitBudget,filters});
   if(/^make it (?:two|\d+)$|^change (?:it|quantity)\b/.test(text)) return intentSchema.parse({intent:"UPDATE_QUANTITY",isFollowUp:true,explicitBudget,filters});
-  if(/\b(?:add|put|order|select|choose|i want)\b.*\b(cart|option|it|dish|food|one|that|first|second|third|last)\b/.test(text)) return intentSchema.parse({intent:"ADD_TO_CART",isFollowUp:true,explicitBudget,filters});
+  if(/\b(?:add|put|select|choose)\b.*\b(cart|option|it|dish|food|one|that|first|second|third|fourth|fifth|last)\b/.test(text)||
+     /\b(?:order|i want)\b\s+(?:to\s+(?:add|order)\s+)?(?:the\s+)?(?:it|that|this|(?:first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|last)(?:\s+(?:option|one|item|dish))?|option\s+\d+)\b/.test(text)) {
+    return intentSchema.parse({intent:"ADD_TO_CART",isFollowUp:true,explicitBudget,filters});
+  }
 
   if(/^(?:clear|reset)\s+(?:all\s+)?filters?\b/.test(text))filters.clearFilters=["all"];
   else {

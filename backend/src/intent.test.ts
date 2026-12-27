@@ -27,6 +27,13 @@ describe("deterministic food intent extraction",()=>{
     ["Show previous","SHOW_PREVIOUS",undefined],
     ["Add the second option","ADD_TO_CART",undefined],
     ["Add the second one","ADD_TO_CART",undefined],
+    ["I want the second option","ADD_TO_CART",undefined],
+    ["I want vegetarian food under ₹300","SEARCH_BY_PRICE","dishes"],
+    ["I want spicy chicken dishes","SEARCH_BY_SPICE","dishes"],
+    ["I want to order vegetarian food under ₹300","SEARCH_BY_PRICE","dishes"],
+    ["Checkout","PREVIEW_ORDER",undefined],
+    ["Preview my order","PREVIEW_ORDER",undefined],
+    ["Proceed to checkout","PREVIEW_ORDER",undefined],
     ["Remove that","REMOVE_FROM_CART",undefined],
     ["What's my total?","VIEW_CART",undefined]
   ])("classifies %s", (message,intent,resultType)=>{
@@ -81,6 +88,9 @@ describe("deterministic food intent extraction",()=>{
     expect(profile.intent).toBe("UPDATE_PROFILE_BUDGET");
     expect(profile.profileBudgetUpdate).toBe(1200);
     expect(profile.explicitBudget).toBeUndefined();
+    const etaOnly=extractIntent("Show me food under 30 minutes");
+    expect(etaOnly.explicitBudget).toBeUndefined();
+    expect(etaOnly.filters.maxEta).toBe(30);
   });
 
   it("recognizes multi-turn constraint refinements without treating a new specific search as a follow-up",()=>{
