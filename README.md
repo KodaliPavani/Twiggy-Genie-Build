@@ -4,7 +4,9 @@ An AI-powered, safety-first food discovery and ordering assistant built as a Typ
 
 > **India AI Open — Round 2: AI Engineer (Build)**  
 > **Repository:** <https://github.com/KodaliPavani/Twiggy-Genie-Build>  
-> **Deployment Status:** Not yet publicly deployed (local development verified; production deployment guide included below).
+> **Live Frontend:** <https://order-food-with-ai.vercel.app>  
+> **Live Backend API:** <https://twiggy-genie-build-dvak.onrender.com>  
+> **Live MCP Endpoint:** <https://twiggy-genie-build-dvak.onrender.com/mcp>
 
 ---
 
@@ -97,7 +99,7 @@ For database schema, sequence diagrams, state transitions, and security internal
 | **Stage 5: M4 — Conversational Agent** | Completed (deterministic path) | Implemented deterministic intent extraction, multi-turn filter/pagination/budget memory, clarification prompts, and separate confirmation turns. | Tested via backend/Supertest (`app.test.ts` + `intent.test.ts`). Optional live Gemini enrichment was not evaluated (no API key configured during audits). |
 | **Stage 6: M5 — Safety & Guardrails** | Partially Completed | Enforced diet, allergens, final-payable budget, ₹2,000 reconfirmation flag, user isolation, confirmation replay/expiry checks, and untrusted metadata on restaurant descriptions. | Backend guardrails fully verified. External third-party MCP host models cannot be guaranteed from this repository to honor untrusted-data warnings. |
 | **Stage 7: M6 — Evaluation & Testing** | Partially Completed (39/40 = 97.5%) | Built automated evaluator executing all 40 intents in `dataset/intents.json` against isolated evaluation users with strict restriction checks. | 39/40 passed, **0 constraint violations**. Intent 5 failed because 0 open Pune restaurants have paneer-biryani dishes. Deterministic mode only (Gemini disabled). |
-| **Stage 8: UX Hardening & Deployment** | Local Ready / **Not Deployed** | Added full cart-to-order UI (Preview Order, Confirm Order, tracking/cancellation cards), unified budget summary, Track Placed Orders & Order History views, and cleaned account menu. Prepared Render + Vercel deployment plan. | `npm run build` and **202/202** backend/MCP test executions pass locally. Public deployment remains pending (no live Render/Vercel URLs yet). |
+| **Stage 8: UX Hardening & Deployment** | Completed (Free-tier Demo) | Added full cart-to-order UI (Preview Order, Confirm Order, tracking/cancellation cards), unified budget summary, Track Placed Orders & Order History views, cleaned account menu, and deployed frontend to Vercel and backend/MCP to Render. | `npm run build` and **202/202** backend/MCP tests pass. Live on Vercel + Render Free tier (cold starts after idle; no persistent disk — user/order data resets on restart while dataset re-seeds automatically). |
 
 ---
 
@@ -337,26 +339,27 @@ Connect with MCP Inspector, Claude Desktop, or Cursor using:
 
 ## 15. Deployment
 
-> **Status: Not deployed yet.** No live Render, Vercel, or public MCP URLs exist. The repository is published at <https://github.com/KodaliPavani/Twiggy-Genie-Build>, but cloud-provider services have not been provisioned.
+> **Status: Deployed and verified (free-tier demo).** Both frontend and backend/MCP are live over HTTPS.
 
-| Service | Planned Host | Live URL |
+| Service | Host | Live URL |
 |---|---|---|
-| Frontend | Vercel (static Vite) | Not deployed |
-| Commerce API & MCP | Render Web Service (single instance) | Not deployed (`/mcp` on API origin) |
-| Database | SQLite on Render Persistent Disk (`/var/data/twiggy.db`) | Not deployed |
+| **Frontend** | Vercel (static Vite) | <https://order-food-with-ai.vercel.app> |
+| **Commerce API** | Render Web Service (single instance) | <https://twiggy-genie-build-dvak.onrender.com> |
+| **MCP (Streamable HTTP)** | Render Web Service (`/mcp`) | <https://twiggy-genie-build-dvak.onrender.com/mcp> |
+| **Health Check** | Render Web Service (`/api/health`) | <https://twiggy-genie-build-dvak.onrender.com/api/health> |
 
 ### Render Backend + MCP Configuration
-- **Root directory:** Repository root | **Instances:** `1` (required for SQLite disk)
-- **Build command:** `npm ci && npm run build`
+- **Root directory:** Repository root | **Instances:** `1`
+- **Build command:** `npm ci --include=dev && npm run build --workspace backend` *(includes `devDependencies` required for `tsc` and `tsx` when `NODE_ENV=production`)*
 - **Start command:** `npm run db:seed && npm run start --workspace backend`
-- **Health check:** `/api/health` | **Persistent disk mount:** `/var/data` (`DATABASE_PATH=/var/data/twiggy.db`)
-- **Required env vars:** `NODE_ENV=production`, `DATABASE_PATH`, `FRONTEND_URL` (exact Vercel HTTPS origin), `JWT_SECRET` (≥ 32 chars), plus optional `DELIVERY_RADIUS_KM`, `TRAVEL_SPEED_KMH`, `CONFIRMATION_TTL_MINUTES`, `GEMINI_API_KEY`, `GEMINI_MODEL`. Leave `PORT` to Render and omit `MCP_PORT` so only one process serves REST + MCP.
-- *Limitation:* Render persistent disks require a paid plan and support single-instance services only (no horizontal scaling).
+- **Health check:** `/api/health`
+- **Environment variables:** `NODE_ENV=production`, `DATABASE_PATH=./data/twiggy.db` *(free tier)*, `FRONTEND_URL=https://order-food-with-ai.vercel.app` *(exact origin, no trailing slash)*, `JWT_SECRET` (≥ 32 chars), `DELIVERY_RADIUS_KM=15`, `TRAVEL_SPEED_KMH=30`, `CONFIRMATION_TTL_MINUTES=10`, optional `GEMINI_API_KEY` / `GEMINI_MODEL=gemini-2.0-flash`. Leave `PORT` to Render and omit `MCP_PORT`.
+- *Free-tier limitation:* Render's Free plan spins down after inactivity (30–60 s cold start) and has no persistent disk, so user accounts/orders reset on restart while restaurants and dishes re-seed automatically. For durable persistence, upgrade to a paid Render Starter instance with a persistent disk mounted at `/var/data` and set `DATABASE_PATH=/var/data/twiggy.db`.
 
 ### Vercel Frontend Configuration
 - **Root directory:** Repository root | **Install:** `npm ci`
 - **Build command:** `npm run build --workspace frontend` | **Output directory:** `frontend/dist`
-- **Env var:** `VITE_API_URL=https://<render-service>.onrender.com` (public URL only—never secrets).
+- **Environment variable:** `VITE_API_URL=https://twiggy-genie-build-dvak.onrender.com` — **Type must be `Config` (not `Secret`)** because `VITE_*` variables are exposed to the browser at build time. Redeploy after changing.
 
 ### Post-Deployment Verification Checklist
 1. `GET <API_BASE_URL>/api/health` → HTTP 200 `{"ok":true}`.
